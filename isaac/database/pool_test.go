@@ -1206,6 +1206,98 @@ func (t *testNewOperationPool) TestSelectedOperationsRemainCandidates() {
 	})
 }
 
+// TestSelectionFilterSkipsAndKeepsOperations verifies that a selection filter
+// can defer an operation for only the current proposal without removing it
+// from the pool candidate queue.
+func (t *testNewOperationPool) TestSelectionFilterSkipsAndKeepsOperations() {
+	pst := t.NewPool()
+	defer pst.Close()
+
+	ops := make([]base.Operation, 3)
+	for i := range ops {
+		fact := isaac.NewDummyOperationFact(
+			util.UUID().Bytes(),
+			valuehash.RandomSHA256(),
+		)
+		op, err := isaac.NewDummyOperation(
+			fact,
+			t.local.Privatekey(),
+			t.networkID,
+		)
+		t.NoError(err)
+
+		ops[i] = op
+
+		added, err := pst.SetOperation(context.Background(), op)
+		t.NoError(err)
+		t.True(added)
+	}
+
+	containsHash := func(hs [][2]util.Hash, target util.Hash) bool {
+		for i := range hs {
+			if hs[i][0].Equal(target) {
+				return true
+			}
+		}
+
+		return false
+	}
+
+	height := base.Height(33)
+	deferred := ops[0]
+
+	// ops[0]만 이번 proposal에서 보류한다.
+	selectionFilter := func(
+		meta isaac.PoolOperationRecordMeta,
+	) (bool, error) {
+		return !meta.Operation().Equal(deferred.Hash()), nil
+	}
+
+	// limit은 2이다. ops[0]을 skip해도 뒤의 두 operation으로 limit까지
+	// 채워져야 한다.
+	selected, err := pst.OperationHashesWithSelectionFilter(
+		context.Background(),
+		height,
+		2,
+		nil, // remove filter 없음: 어떤 operation도 제거하지 않음
+		selectionFilter,
+	)
+	t.NoError(err)
+	t.Len(selected, 2)
+
+	t.False(
+		containsHash(selected, deferred.Hash()),
+		"selection filter가 보류한 operation은 이번 proposal에 들어가면 안 됨",
+	)
+	t.True(containsHash(selected, ops[1].Hash()))
+	t.True(containsHash(selected, ops[2].Hash()))
+
+	// selection filter의 false는 remove가 아니므로 pool 제거 marker도 없어야 한다.
+	t.Empty(t.removedNewOperations(pst))
+
+	// 다음 proposal 선택에서는 보류했던 operation도 다시 candidate여야 한다.
+	// OperationHashes는 selection filter 없이 호출하므로 세 operation 모두
+	// 선택될 수 있어야 한다.
+	nextSelected, err := pst.OperationHashes(
+		context.Background(),
+		height+1,
+		3,
+		nil,
+	)
+	t.NoError(err)
+	t.Len(nextSelected, 3)
+
+	for i := range ops {
+		t.True(
+			containsHash(nextSelected, ops[i].Hash()),
+			"operation %q must remain a pool candidate",
+			ops[i].Hash(),
+		)
+	}
+
+	t.Empty(t.removedNewOperations(pst))
+}
+
 func TestNewOperationPool(t *testing.T) {
 	suite.Run(t, new(testNewOperationPool))
 }

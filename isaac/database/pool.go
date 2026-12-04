@@ -267,7 +267,24 @@ func (db *TempPool) OperationHashes(
 	limit uint64,
 	filter func(isaac.PoolOperationRecordMeta) (bool, error),
 ) ([][2]util.Hash, error) {
+	return db.OperationHashesWithSelectionFilter(
+		ctx,
+		height,
+		limit,
+		filter,
+		nil,
+	)
+}
+
+func (db *TempPool) OperationHashesWithSelectionFilter(
+	ctx context.Context,
+	height base.Height,
+	limit uint64,
+	removeFilter func(isaac.PoolOperationRecordMeta) (bool, error),
+	selectionFilter func(isaac.PoolOperationRecordMeta) (bool, error),
+) ([][2]util.Hash, error) {
 	e := util.StringError("find new operations")
+
 	if err := ctx.Err(); err != nil {
 		return nil, e.Wrap(err)
 	}
@@ -277,28 +294,33 @@ func (db *TempPool) OperationHashes(
 		return nil, e.Wrap(err)
 	}
 
-	nfilter := filter
-	if nfilter == nil {
-		nfilter = func(isaac.PoolOperationRecordMeta) (bool, error) { return true, nil }
+	nremoveFilter := removeFilter
+	if nremoveFilter == nil {
+		nremoveFilter = func(isaac.PoolOperationRecordMeta) (bool, error) {
+			return true, nil
+		}
+	}
+
+	nselectionFilter := selectionFilter
+	if nselectionFilter == nil {
+		nselectionFilter = func(isaac.PoolOperationRecordMeta) (bool, error) {
+			return true, nil
+		}
 	}
 
 	ops := make([][2]util.Hash, limit)
 
-	// NOTE removeOrdered collects corrupt ordered entries; removeOps collects
-	// operations that are no longer proposal candidates(known/in-state/expired/
-	// unsupported). Selected operations are intentionally kept in the ordered
-	// queue so a proposer can re-include them when a proposal fails to become a
-	// block. Both can exceed `limit`, so they grow dynamically.
 	var removeOrdered [][]byte
+
 	var removeOps []util.Hash
 
 	facts := make(map[string]struct{})
 	defer func() {
 		clear(facts)
-		facts = nil
 	}()
 
 	var opsindex uint64
+
 	if err := pst.Iter(
 		leveldbutil.BytesPrefix(leveldbKeyPrefixNewOperationOrdered[:]),
 		func(k []byte, b []byte) (bool, error) {
@@ -313,16 +335,15 @@ func (db *TempPool) OperationHashes(
 				return true, nil
 			}
 
-			switch ok, err := nfilter(meta); {
+			switch ok, err := nremoveFilter(meta); {
 			case err != nil:
 				return false, err
 			case !ok:
-				// NOTE excluded by filter(known/in-state/expired/unsupported);
-				// drop from the candidate queue.
 				removeOps = append(removeOps, meta.Operation())
 
 				return true, nil
 			}
+
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
@@ -331,36 +352,39 @@ func (db *TempPool) OperationHashes(
 				return true, nil
 			}
 
-			// NOTE selected operation stays in the ordered queue. It is removed
-			// only after it is processed into a block(known/in-state) or
-			// otherwise excluded by the filter above, not at selection time.
-			facts[meta.Fact().String()] = struct{}{}
-			ops[opsindex] = [2]util.Hash{meta.Operation(), meta.Fact()}
-			opsindex++
-
-			if opsindex == limit {
-				return false, nil
+			switch ok, err := nselectionFilter(meta); {
+			case err != nil:
+				return false, err
+			case !ok:
+				return true, nil
 			}
 
-			return true, nil
+			facts[meta.Fact().String()] = struct{}{}
+			ops[opsindex] = [2]util.Hash{
+				meta.Operation(),
+				meta.Fact(),
+			}
+			opsindex++
+
+			return opsindex < limit, nil
 		},
 		true,
 	); err != nil {
 		return nil, e.Wrap(err)
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, e.Wrap(err)
-	}
-	if err := db.removeNewOperationOrdereds(removeOrdered); err != nil {
-		return nil, e.Wrap(err)
-	}
 
 	if err := ctx.Err(); err != nil {
 		return nil, e.Wrap(err)
 	}
+
+	if err := db.removeNewOperationOrdereds(removeOrdered); err != nil {
+		return nil, e.Wrap(err)
+	}
+
 	if err := db.setRemoveNewOperations(ctx, height, removeOps); err != nil {
 		return nil, e.Wrap(err)
 	}
+
 	if err := ctx.Err(); err != nil {
 		return nil, e.Wrap(err)
 	}
